@@ -1,0 +1,215 @@
+name: Release
+
+# 发布流程：两条路都能出包，共用同一套矩阵构建。
+#
+#   路径 A（推荐）：本地打 tag → push 到 Gitee → 同步到 GitHub → 触发 push:tags
+#   路径 B（保底）：在 GitHub 页面建 Release 并发布 → 触发 release:published
+#
+# 两条路都必须有：本地 commit 只推到 Gitee，由同步带到 GitHub，所以「tag 能不能
+# 跟着同步」不完全在我们控制范围内（历史 0.1.0 tag 确实到过 GitHub，但那是同步
+# 还是当年代理直推，无法从仓库状态区分）。路径 B 不依赖 tag 同步。
+#
+# 不会无限循环：workflow 自己用 GITHUB_TOKEN 创建/更新 Release 时，GitHub 不会
+# 因此再触发一次 workflow（官方文档：除 workflow_dispatch / repository_dispatch
+# 外，GITHUB_TOKEN 产生的事件不创建新的 run）。
+#
+# 只在 GitHub 上生效。推到 Gitee 不会触发这里的任何东西 —— 两个平台相互独立，
+# Gitee 流水线是控制台配置，不读 .github/workflows/（见 doc/ci-gitee.md）。
+#
+# 为什么必须用三个 runner：jpackage 只能打包当前系统，不能交叉编译；
+# macOS 的 app-image 也必须在 macOS 上生成（见 app-ui/build.gradle.kts 的注释）。
+#
+# workflow_dispatch 用于手动验证打包：在分支上触发时只上传 workflow artifacts，
+# 不创建 Release；在 tag 上触发时与 tag push 等价（版本以 tag 为准）。
+
+on:
+  push:
+    tags:
+      # 两种命名都接受：本仓库 0.1.0 的历史 tag 没有 v 前缀，
+      # 而 0.2.0 起打算用 v 前缀。两种都接，避免「打了 tag 却静默不触发」。
+      - 'v*'
+      - '[0-9]*'
+
+  # 路径 B：在 GitHub 页面上建 Release 并点发布。
+  # 用 published 而不是 created：草稿 release 的 created 不触发 workflow
+  # （官方文档明确说明），而且 UI 建 release 时可能自动存为草稿。
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '要打包的版本号（不带 v 前缀；在 tag 上手动触发时以 tag 为准）'
+        required: true
+        default: '0.2.0'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Package (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # jpackage 不能交叉打包：每个 runner 只构建自己系统的产物。
+        # macos-latest 的架构跟随 GitHub 的 runner 镜像（x64 / arm64 随镜像更新而变化）；
+        # 如需同时覆盖 Intel Mac，可再加一条 macos-13（它产出 macos-x64 的 zip）。
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # jpackage 需要完整 JDK（不是 JRE）；JDK 25 的工具链由 setup-java 提供，
+      # gradle.properties 里 auto-download=false，Gradle 会直接使用 JAVA_HOME。
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          # release 事件下 github.ref 同样是 refs/tags/<tag>，但这里显式列出，
+          # 不依赖 GITHUB_REF_TYPE 在各事件下的取值差异。
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            VERSION="${DISPATCH_VERSION}"
+          else
+            echo "::error::Release builds must run from a tag (push tag or published release)"
+            exit 1
+          fi
+
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid version '$VERSION'; expected e.g. 0.2.0"
+            exit 1
+          fi
+
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building MQ Client $VERSION on ${RUNNER_OS}"
+
+      - name: Show toolchain
+        shell: bash
+        run: |
+          java -version
+          echo "JAVA_HOME=$JAVA_HOME"
+
+      - name: Package (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: ./gradlew :app-ui:zipDistributable "-Pversion=${{ steps.version.outputs.value }}" --console=plain
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./gradlew.bat :app-ui:zipDistributable "-Pversion=${{ steps.version.outputs.value }}" --console=plain
+
+      - name: Verify artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+          ZIPS=(app-ui/build/compose/binaries/main/MQClient-${{ steps.version.outputs.value }}-*.zip)
+          if [ ${#ZIPS[@]} -ne 1 ]; then
+            echo "::error::Expected exactly one zip for ${{ steps.version.outputs.value }}, found ${#ZIPS[@]}"
+            exit 1
+          fi
+          ZIP="${ZIPS[0]}"
+          ls -lh "$ZIP"
+
+          # 确认 zip 不是空包，且顶层目录与当前平台匹配：
+          #   Windows -> MQClient/MQClient.exe
+          #   Linux   -> MQClient/bin/MQClient
+          #   macOS   -> MQClient.app/（bundle 目录）
+          jar tf "$ZIP" > "$RUNNER_TEMP/zip-contents.txt"
+          sed -n '1,15p' "$RUNNER_TEMP/zip-contents.txt"
+
+          case "${RUNNER_OS}" in
+            macOS)
+              grep -q '^MQClient\.app/Contents/MacOS/MQClient$' "$RUNNER_TEMP/zip-contents.txt"
+              # ditto 压出的条目保留 Unix 权限位：启动器必须可执行。
+              unzip -Z -l "$ZIP" | grep 'MQClient\.app/Contents/MacOS/MQClient$' | grep -Eq '^-rwx'
+              ;;
+            Windows)
+              grep -q '^MQClient/MQClient\.exe$' "$RUNNER_TEMP/zip-contents.txt"
+              ;;
+            Linux)
+              grep -q '^MQClient/bin/MQClient$' "$RUNNER_TEMP/zip-contents.txt"
+              # zip -y 保留符号链接与权限位：启动器必须可执行。
+              unzip -Z -l "$ZIP" | grep 'MQClient/bin/MQClient$' | grep -Eq '^-rwx'
+              ;;
+            *)
+              echo "::error::Unknown runner OS: ${RUNNER_OS}"
+              exit 1
+              ;;
+          esac
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MQClient-${{ runner.os }}-${{ steps.version.outputs.value }}
+          path: app-ui/build/compose/binaries/main/MQClient-${{ steps.version.outputs.value }}-*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    # 在分支上手动触发时只构建、不发布；tag push 或手动选 tag 才创建 Release。
+    # 不用 startsWith(github.ref, 'refs/tags/v')：那样无 v 前缀的 tag 会被静默跳过。
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # 下载本工作流的 artifacts 需要读取 Actions 数据。
+      actions: read
+
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: MQClient-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          # 路径 B（手动建 release）时保留你自己写的标题 / 说明 / prerelease 标记：
+          # 空值会让 action 回退到已有的值（源码：input_name || existingRelease.name）。
+          # 路径 A（tag push）才用统一标题并自动生成 notes。
+          name: ${{ github.event_name != 'release' && format('MQ Client {0}', github.ref_name) || '' }}
+          generate_release_notes: ${{ github.event_name != 'release' }}
+          prerelease: ${{ github.event_name != 'release' && contains(github.ref_name, '-') || '' }}
+          fail_on_unmatched_files: true
+          draft: false
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt

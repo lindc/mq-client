@@ -12,3 +12,13 @@ plugins {
     alias(libs.plugins.kotlinSerialization) apply false
     alias(libs.plugins.sqldelight) apply false
 }
+
+// 版本号单一来源：gradle.properties 的 `version=...`。
+// 发布时由 CI 用 `-Pversion=0.2.0` 覆盖（值来自 v0.2.0 tag）。
+// `-P` 是 Gradle 属性，不是 JVM 系统属性，所以不能用 System.getProperty("version")。
+val appVersion = providers.gradleProperty("version").getOrElse("0.2.0")
+
+// 子项目默认不继承 root 的 version，这里统一注入，模块里直接读 project.version 即可。
+allprojects {
+    version = appVersion
+}

@@ -77,6 +77,55 @@ kotlin {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 版本号：root build.gradle.kts 已经把 gradle.properties / -Pversion 的值注入到
+// project.version。这里只负责把它转成 jpackage 能接受的格式。
+// ---------------------------------------------------------------------------
+val appVersion = version.toString()
+
+/** jpackage 只接受数字点分版本（不认 -SNAPSHOT / -rc1），包元数据里丢掉预发布后缀。 */
+fun String.toJpackageVersion(): String {
+    val numeric = substringBefore('-').substringBefore('+')
+    val parts = numeric.split('.').map { part ->
+        part.toIntOrNull() ?: error(
+            "版本 '$this' 不是数字点分格式；jpackage 需要 MAJOR[.MINOR][.PATCH]"
+        )
+    }
+    require(parts.size in 1..3) { "版本 '$this' 最多只能有三段（MAJOR.MINOR.PATCH）" }
+    return (parts + List(3 - parts.size) { 0 }).joinToString(".")
+}
+
+/**
+ * macOS 的 CFBundleVersion 不接受主版本 0。
+ *
+ * 依据是 jpackage 自己的校验（JDK 25，
+ * src/jdk.jpackage/macosx/classes/jdk/jpackage/internal/CFBundleVersion.java）：
+ *
+ *     if (BigInteger.ZERO.equals(components[0])) {
+ *         throw new IllegalArgumentException(I18N.getString(
+ *                 "message.version-string-first-number-not-zero"));
+ *     }
+ *
+ * 它的调用链是 MacFromParams -> MacApplicationBuilder.create() ->
+ * validateAppVersion() -> CFBundleVersion.of(app.version())，也就是说
+ * `createDistributable`（app-image）本身就会失败，不只是 dmg/pkg。报错是
+ * "The first number in an app-version cannot be zero or negative."
+ *
+ * 因此只做包元数据映射：0.2.0 -> 1.2.0。
+ * zip 文件名与 GitHub Release tag 仍用原始逻辑版本（0.2.0）。
+ */
+fun String.toMacOsPackageVersion(): String {
+    val v = toJpackageVersion()
+    val mapped = if (v.startsWith("0.")) "1${v.drop(1)}" else v
+    // 映射规则的不变量：CFBundleVersion 要求首段 > 0 且最多三段。
+    // 放到配置阶段断言，让回归在本地/CI 配置期就报错，而不是等到 macOS runner
+    // 上打包时才收到 jpackage 的 IllegalArgumentException。
+    require(mapped.substringBefore('.').toInt() > 0) {
+        "macOS packageVersion '$mapped'（源自 '$this'）首段必须大于 0"
+    }
+    return mapped
+}
+
 compose.desktop {
     application {
         mainClass = "com.mqclient.app.MainKt"
@@ -103,8 +152,8 @@ compose.desktop {
             packageName = "MQClient"
 
             // 版本号只影响包元数据（Linux 的 .desktop、Windows 的 exe 属性）。
-            // 若以后要打 MSI，MSI 要求第一段不能是 0，那时再改成 "1.0.0"。
-            packageVersion = "0.2.0"
+            // 逻辑版本来自 project.version（gradle.properties / -Pversion）。
+            packageVersion = appVersion.toJpackageVersion()
 
             // 不用 includeAllModules = true，改用显式清单：把 jdk.compiler / jdk.javadoc /
             // jdk.jshell / jdk.jlink / jdk.jpackage 这些开发工具模块打进交付镜像没有意义。
@@ -154,6 +203,10 @@ compose.desktop {
             macOS {
                 iconFile.set(project.file("packaging/logo.icns"))
                 bundleID = "com.mqclient.app"
+                // jpackage 的 CFBundleVersion 校验要求首段 > 0：0.2.0 -> 1.2.0。
+                // 这个映射只作用于 .app 的包元数据，不影响 zip 文件名（见下方
+                // zipDistributable 用 appVersion 命名）。
+                packageVersion = appVersion.toMacOsPackageVersion()
             }
             linux {
                 iconFile.set(project.file("src/commonMain/composeResources/drawable/logo.png"))
@@ -163,11 +216,13 @@ compose.desktop {
 }
 
 // ---------------------------------------------------------------------------
-// Windows 免安装 zip 导出（app-image → zip，非 MSI）：
+// 免安装 zip 导出（app-image → zip，非安装包）：
 //
 //   ./gradlew :app-ui:zipDistributable
-//   → app-ui/build/compose/binaries/main/MQClient-0.2.0-windows-x64.zip
-//     解压后 MQClient/MQClient.exe 双击即用（自带精简 runtime，无需装 JDK）。
+//   → app-ui/build/compose/binaries/main/MQClient-0.2.0-<os>-<arch>.zip
+//     Windows/Linux: 解压后 MQClient/MQClient(.exe) 双击/直接运行
+//     macOS:         解压后 MQClient.app，双击运行
+//     三种包都自带精简 runtime，无需安装 JDK。
 //
 // 为什么需要下面两步修复：WiX 工具集只服务于 msi/exe 安装器，本工程用不到；
 // 但 compose 插件在 Windows 上仍会注册 downloadWix / unzipWix（要从 GitHub 下载，
@@ -199,38 +254,71 @@ afterEvaluate {
         dependsOn(ensureWixToolsetDir)
     }
 
-    tasks.register<Zip>("zipDistributable") {
-        group = "distribution"
-        description =
-            "把 createDistributable 的免安装 app-image 压成 zip（Windows 解压即用，非 MSI）。"
-        dependsOn(tasks.named("createDistributable"))
+    // 产物命名信息在配置阶段算一次，三种平台的打包任务共用。
+    // 文件名用 appVersion（允许 -rc1 之类的后缀），而不是 jpackage 的纯数字版本。
+    val dist = compose.desktop.application.nativeDistributions
+    val pkgName = dist.packageName ?: error("nativeDistributions.packageName is not set")
 
-        // 产物名与 compose DSL 的 packageName / packageVersion 保持单一来源。
-        // 局部变量避开 Zip 任务自带的 name 属性（CopySpec 闭包内会歧义解析）；
-        // compose DSL 的两个属性声明为可空，上面已显式赋值，此处断言非空。
-        val dist = compose.desktop.application.nativeDistributions
-        val pkgName = dist.packageName ?: error("nativeDistributions.packageName is not set")
-        val pkgVersion = dist.packageVersion ?: error("nativeDistributions.packageVersion is not set")
+    // 按**当前宿主** OS/架构打标签：jpackage 只能打包当前系统（不能交叉），
+    // 同一任务在 Linux/macOS 上运行时自动得到对应平台的 zip 名。
+    val hostOs = providers.systemProperty("os.name").get().lowercase()
+    val osTag = when {
+        hostOs.contains("win") -> "windows"
+        hostOs.contains("mac") || hostOs.contains("darwin") -> "macos"
+        else -> "linux"
+    }
+    val archTag = when (providers.systemProperty("os.arch").get().lowercase()) {
+        "aarch64", "arm64" -> "arm64"
+        else -> "x64"
+    }
 
-        // 按**当前宿主** OS/架构打标签：jpackage 只能打包当前系统（不能交叉），
-        // 同一任务在 Linux/macOS 上运行时自动得到对应平台的 zip 名。
-        val hostOs = providers.systemProperty("os.name").get().lowercase()
-        val osTag = when {
-            hostOs.contains("win") -> "windows"
-            hostOs.contains("mac") || hostOs.contains("darwin") -> "macos"
-            else -> "linux"
+    val archiveName = "$pkgName-$appVersion-$osTag-$archTag.zip"
+    // macOS 的 app-image 是 MQClient.app（bundle 目录），Windows/Linux 是 MQClient/。
+    val appImageName = if (osTag == "macos") "$pkgName.app" else pkgName
+    val appImageRoot = layout.buildDirectory.dir("compose/binaries/main/app")
+    val appImageDir = layout.buildDirectory.dir("compose/binaries/main/app/$appImageName")
+    val archiveFile = layout.buildDirectory.file("compose/binaries/main/$archiveName")
+
+    // 为什么不用一个 Gradle Zip task 通吃：
+    //  - Gradle 的 Zip 会把符号链接解引用成普通文件，并且不写 Unix 权限位；
+    //    Linux/macOS 解压后启动器会变成 0644，直接 “Permission denied”。
+    //  - macOS 的 .app 必须用 ditto 压，才能保留 bundle 内的符号链接、权限和扩展属性。
+    // Windows 没有这些约束，继续用 Gradle Zip。
+    when (osTag) {
+        "linux" -> tasks.register<Exec>("zipDistributable") {
+            group = "distribution"
+            description = "把 Linux 免安装 app-image 压成 zip（保留符号链接与可执行位）。"
+            dependsOn(tasks.named("createDistributable"))
+            workingDir = appImageRoot.get().asFile
+            commandLine("zip", "-r", "-y", "-q", archiveFile.get().asFile.absolutePath, appImageName)
+            doFirst { archiveFile.get().asFile.delete() }
+            inputs.dir(appImageDir.get().asFile)
+            outputs.file(archiveFile)
         }
-        val archTag = when (providers.systemProperty("os.arch").get().lowercase()) {
-            "aarch64", "arm64" -> "arm64"
-            else -> "x64"
-        }
-        archiveFileName.set("$pkgName-$pkgVersion-$osTag-$archTag.zip")
-        destinationDirectory.set(layout.buildDirectory.dir("compose/binaries/main"))
 
-        // 包一层顶层文件夹：解压后是 MQClient/MQClient.exe，不会把 exe / runtime
-        // 散落进解压目标目录。
-        from(layout.buildDirectory.dir("compose/binaries/main/app/$pkgName")) {
-            into(pkgName)
+        "macos" -> tasks.register<Exec>("zipDistributable") {
+            group = "distribution"
+            description = "把 macOS 免安装 .app 压成 zip（ditto 保留 bundle 结构）。"
+            dependsOn(tasks.named("createDistributable"))
+            commandLine(
+                "ditto", "-c", "-k", "--sequesterRsrc", "--keepParent",
+                appImageDir.get().asFile.absolutePath,
+                archiveFile.get().asFile.absolutePath,
+            )
+            doFirst { archiveFile.get().asFile.delete() }
+            inputs.dir(appImageDir.get().asFile)
+            outputs.file(archiveFile)
+        }
+
+        else -> tasks.register<Zip>("zipDistributable") {
+            group = "distribution"
+            description = "把 Windows 免安装 app-image 压成 zip（解压即用，非安装包）。"
+            dependsOn(tasks.named("createDistributable"))
+            archiveFileName.set(archiveName)
+            destinationDirectory.set(layout.buildDirectory.dir("compose/binaries/main"))
+            from(appImageDir) {
+                into(appImageName)
+            }
         }
     }
 }
