@@ -52,6 +52,21 @@ MQ Client Desktop 是一个单窗口桌面应用，可连接四种消息中间�
 StarRocks 的 SQL 控制台与会话页提供慢查询诊断入口，上下文中包含 SQL 文本、`EXPLAIN` 计划
 以及所引用表的字段结构。
 
+## 下载
+
+每次发布都会附带三个平台的免安装压缩包 —— 无需安装 JDK，压缩包内已含精简 JRE：
+
+**[最新发布](https://github.com/lindc/mq-client/releases/latest)** · [全部发布](https://github.com/lindc/mq-client/releases)
+
+| 平台 | 压缩包 | 解压后运行 |
+|---|---|---|
+| Windows | `MQClient-<version>-windows-x64.zip` | `MQClient\MQClient.exe` |
+| Linux | `MQClient-<version>-linux-x64.zip` | `./MQClient/bin/MQClient` |
+| macOS（Apple Silicon） | `MQClient-<version>-macos-arm64.zip` | `MQClient.app` |
+
+macOS 产物未签名也未公证，首次打开需右键 →「打开」。三个包的 SHA-256 校验和随发布附在
+`SHA256SUMS.txt` 里。当前发布矩阵不包含 Intel Mac。
+
 ## 能力范围
 
 ### 消息中间件
@@ -202,7 +217,7 @@ mq-client/
 **环境要求**：JDK 25（构建使用 `jvmToolchain(25)`），Gradle wrapper 9.7.1。
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/lindc/mq-client.git
 cd mq-client
 ./gradlew :app-ui:run          # 开发运行
 ```
@@ -224,7 +239,7 @@ bash ./scripts/verify.sh
 
 产物写入 `app-ui/build/compose/binaries/main/`，命名为 `MQClient-0.2.0-<os>-<arch>.zip`。
 jpackage 只能打包当前操作系统，各平台的 zip 需在对应平台构建。压缩包内含精简 JRE，解压后
-运行 `MQClient/MQClient.exe`（Windows）或 `./MQClient/bin/MQClient`（Linux/macOS）。
+运行 `MQClient/MQClient.exe`（Windows）、`./MQClient/bin/MQClient`（Linux）或 `MQClient.app`（macOS）。
 
 **数据目录** —— 所有数据保存在 `~/.mqclient/`：
 

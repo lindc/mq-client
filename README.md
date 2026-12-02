@@ -57,6 +57,23 @@ For StarRocks, the SQL console and the session panel provide a slow-query diagno
 whose context contains the SQL text, the `EXPLAIN` plan and the column structure of the referenced
 tables.
 
+## Download
+
+Prebuilt portable archives are attached to every release — no JDK required, each archive
+bundles a trimmed JRE:
+
+**[Latest release](https://github.com/lindc/mq-client/releases/latest)** · [all releases](https://github.com/lindc/mq-client/releases)
+
+| Platform | Archive | Unzip and run |
+|---|---|---|
+| Windows | `MQClient-<version>-windows-x64.zip` | `MQClient\MQClient.exe` |
+| Linux | `MQClient-<version>-linux-x64.zip` | `./MQClient/bin/MQClient` |
+| macOS (Apple Silicon) | `MQClient-<version>-macos-arm64.zip` | `MQClient.app` |
+
+macOS builds are unsigned and not notarized, so the first launch needs right-click → Open.
+SHA-256 checksums for all three archives ship as `SHA256SUMS.txt` in the same release.
+Intel Macs are not covered by the current release matrix.
+
 ## Capabilities
 
 ### Message middleware
@@ -214,7 +231,7 @@ mq-client/
 **Requirements**: JDK 25 (the build targets `jvmToolchain(25)`), Gradle wrapper 9.7.1.
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/lindc/mq-client.git
 cd mq-client
 ./gradlew :app-ui:run          # development run
 ```
@@ -237,7 +254,7 @@ bash ./scripts/verify.sh
 Artifacts are written to `app-ui/build/compose/binaries/main/` and named
 `MQClient-0.2.0-<os>-<arch>.zip`. jpackage can only package the host operating system, so each
 platform's zip must be built on that platform. The archive contains a trimmed JRE; unzip and run
-`MQClient/MQClient.exe` (Windows) or `./MQClient/bin/MQClient` (Linux/macOS).
+`MQClient/MQClient.exe` (Windows), `./MQClient/bin/MQClient` (Linux), or `MQClient.app` (macOS).
 
 **Data directory** — everything is stored under `~/.mqclient/`:
 
